@@ -10,7 +10,7 @@ import fs from "node:fs"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
 
-const PUBLISH_AS = "magpie-plugin-loomy-auth"
+const PUBLISH_AS = "@johorion/magpie-loomy-auth"
 
 const FILE = fileURLToPath(new URL("./package.json", import.meta.url))
 const orig = fs.readFileSync(FILE, "utf8")
