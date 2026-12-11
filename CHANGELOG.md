@@ -3,6 +3,16 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.3 — 2026-12-11
+
+**修复：429 被限流后账号被按到「次日重置」，导致 8 个号越用越少（实为其中几个排在队尾）**
+
+- 现象：上游回 429「模型服务当前繁忙」后，被限流的账号显示「9 小时 29 分钟后重置」——不是 ~20 分钟，而是被压到次日 0 点，看着像 8 个号掉到 5 个。
+- 根因：`chatFetch` 撞 429/503 时只设了内部冷却，把上游 429 **原样**交给 magpie，没在响应上写标准 `Retry-After`；上游给的是自定义头 `guard-retry-after-ms`（约 20 分钟），magpie 认的是 `Retry-After`，拿不到就按默认「到重置」罚一天。
+- 修法：新增 `hostRetryAfterSeconds(response)`（优先 `guard-retry-after-ms`，其次 `Retry-After`，兜底 120s）；429/503 响应统一写回 `Retry-After` 头；内部冷却也改用同一来源；冷却短路的 429 也带 `Retry-After`。
+- 效果：被限流的号约 20 分钟自动回池，不再被按到半夜，池子不会「越用越少」。
+- 判据：`node --test tests/retry-after.test.mjs`（7 条全绿）。
+
 ## 0.5.2 — 2026-12-11
 
 **仅元数据更新：npm 包描述补上「微信扫码登录 / 锁住永久积分」（功能与 0.5.1 完全一致）**

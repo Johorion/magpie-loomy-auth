@@ -23,7 +23,7 @@ import { _pure } from "./pure.mjs"
 import { CHAT_TIMEOUT_MS, CLIENT_UA, ERROR_CODES } from "./constants.mjs"
 import { stripOfficialSoulPrompt } from "./prompt.mjs"
 import { chatTracingHeaders } from "./tracing.mjs"
-import { createCooldown, createPacer, retryAfterMs } from "./pacing.mjs"
+import { createCooldown, createPacer, retryAfterMs, hostRetryAfterSeconds } from "./pacing.mjs"
 import { exhausted, dailyExhausted } from "./usage.mjs"
 
 const { businessCode, isAuthErrorCode, prefersTagFormat, rewriteImagesToTags } = _pure
@@ -165,7 +165,7 @@ export async function chatFetch({ input, init, credential, session, usageValue, 
         code: ERROR_CODES.rateLimited,
         status: 429,
       },
-    })
+    }, { "retry-after": String(seconds) })
   }
 
   // 节奏 + 撞限流就冻结这个账号。
@@ -228,6 +228,13 @@ export async function chatFetch({ input, init, credential, session, usageValue, 
   //        （magpie 据此让 agent 压缩上下文，而不是整轮失败）
   const tooLong = await rewriteTooLongRefusal(response, bodyText.length)
   if (tooLong) return tooLong
+
+  // 429 / 503：把上游要求的等待时长写成标准 `Retry-After` 头交给宿主。
+  // 不写这一步，宿主拿不到时长 → 只能按「到次日重置」把账号罚一天，
+  // 于是一被限流就「8 个号只剩几个、越用越少」。写了就只冷却 ~N 分钟，自动回池。
+  if (response.status === 429 || response.status === 503) {
+    response = withRetryAfter(response, hostRetryAfterSeconds(response))
+  }
 
   return response
 }
@@ -402,11 +409,22 @@ async function rewriteTooLongRefusal(response, requestChars = 0) {
   return new Response(rewritten, { status: outStatus, statusText: response.statusText, headers })
 }
 
-function jsonResponse(status, payload) {
+function jsonResponse(status, payload, extraHeaders) {
   return new Response(JSON.stringify(payload), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
   })
+}
+
+/** 给上游 429/503 的响应补一个标准 `Retry-After`（不读 body、保留流）。 */
+function withRetryAfter(response, seconds) {
+  try {
+    const headers = new Headers(response.headers)
+    if (!headers.has("retry-after")) headers.set("retry-after", String(seconds))
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+  } catch {
+    return response
+  }
 }
 
 export { businessCode, isAuthErrorCode, rewriteTooLongRefusal }

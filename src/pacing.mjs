@@ -123,21 +123,34 @@ export function createCooldown({ now = Date.now } = {}) {
   }
 }
 
+const clampNum = (n, lo, hi) => Math.min(Math.max(n, lo), hi)
+
 /**
- * 从响应读 Retry-After（秒数或 HTTP-date）。
- * Loomy 实测不带这个头。实测从 429 到恢复要 83 秒（单次观测），所以默认 90 秒。
+ * 从响应读「上游要求的等待秒数」。优先级：
+ *   ① 自定义头 `guard-retry-after-ms`（毫秒）—— magpie/上游守卫实际给的就是这个（实测约 20 分钟）；
+ *   ② 标准 `Retry-After`（秒数或 HTTP-date）。
+ * 都读不到就返回 fallbackSeconds（默认 120s）。
+ * ⚠ 这个值要写回响应头的 `Retry-After` 交给宿主，宿主才会按 ~N 分钟冷却账号，
+ *   而不是「拿不到时长 → 按到次日重置罚一天」。
+ */
+export function hostRetryAfterSeconds(response, { fallbackSeconds = 120, maxSeconds = 3600, now = Date.now } = {}) {
+  const h = response?.headers
+  const guard = h?.get?.("guard-retry-after-ms")?.trim()
+  if (guard && /^\d+$/.test(guard)) return clampNum(Math.ceil(Number(guard) / 1000), 1, maxSeconds)
+  const raw = h?.get?.("retry-after")?.trim()
+  if (raw) {
+    if (/^\d+$/.test(raw)) return clampNum(Number(raw), 1, maxSeconds)
+    const at = Date.parse(raw)
+    if (Number.isFinite(at)) return clampNum(Math.ceil((at - now()) / 1000), 1, maxSeconds)
+  }
+  return fallbackSeconds
+}
+
+/**
+ * 内部冷却用的毫秒版（读同一来源，封顶 maxMs 防止一个头把号冻太久）。
+ * Loomy 实测 429 到恢复约 83 秒；没有头时默认 90 秒。
  */
 export function retryAfterMs(response, { now = Date.now, fallbackMs = 90_000, maxMs = 10 * 60_000 } = {}) {
-  const raw = response?.headers?.get?.("retry-after")?.trim()
-  let ms
-  if (raw) {
-    const n = Number(raw)
-    if (Number.isFinite(n) && n >= 0) ms = n * 1000
-    else {
-      const at = Date.parse(raw)
-      if (Number.isFinite(at)) ms = Math.max(0, at - now())
-    }
-  }
-  const picked = Number.isFinite(ms) ? ms : fallbackMs
-  return Math.min(Math.max(0, picked), maxMs)
+  const seconds = hostRetryAfterSeconds(response, { fallbackSeconds: fallbackMs / 1000, maxSeconds: maxMs / 1000, now })
+  return clampNum(Math.round(seconds * 1000), 0, maxMs)
 }
