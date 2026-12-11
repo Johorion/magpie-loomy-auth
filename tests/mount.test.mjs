@@ -59,16 +59,16 @@ test("_internal 里没有函数堆在顶层（helper 必须藏在数据对象或
   assert.equal(typeof _internal, "object")
 })
 
-// ── ② 九项钩子 ──────────────────────────────────────────────────────
+// ── ② 钩子（签到已删） ──────────────────────────────────────────────────────
 
-test("九项钩子齐全", async () => {
+test("八个钩子齐全（签到钩子已按用户要求删除）", async () => {
   const plugin = await LoomyAuthPlugin({ client: {}, directory: undefined })
   assert.equal(typeof plugin.config, "function")
   assert.ok(plugin.auth && typeof plugin.auth === "object")
   assert.equal(typeof plugin.auth.refresh, "function")
   assert.equal(typeof plugin.auth.loader, "function")
   assert.equal(typeof plugin.auth.usage, "function")
-  assert.equal(typeof plugin.auth.checkin, "function")
+  assert.equal(plugin.auth.checkin, undefined, "签到钩子已删除，卡上不再出现签到入口")
   assert.equal(typeof plugin.provider.models, "function")
   assert.equal(typeof plugin["chat.headers"], "function")
   assert.equal(plugin.provider.id, "loomy")
@@ -76,14 +76,21 @@ test("九项钩子齐全", async () => {
   assert.ok(Number.isFinite(plugin.auth.maxConcurrency))
 })
 
-test("两种纯网络登录方式都在（不再读本机客户端），且 authorize() 立刻返回", async () => {
+test("三种纯网络登录方式都在（微信扫码 / 短信 / 粘贴，均不读本机客户端）", async () => {
   const plugin = await LoomyAuthPlugin({ client: {} })
-  assert.equal(plugin.auth.methods.length, 2)
+  assert.equal(plugin.auth.methods.length, 3)
   for (const method of plugin.auth.methods) {
     assert.doesNotMatch(method.label, /桌面端|本机客户端/, "脱离官方客户端后不许再有读本机登录态的方式")
   }
 
   for (const method of plugin.auth.methods) {
+    if (method.label.includes("微信")) {
+      // 微信扫码 authorize 会起本地二维码服务器 + 真实拉微信授权页，单测不调它（会挂 5 分钟）；
+      // 这里只确认方法形态正确，真实扫码由人验证。
+      assert.equal(method.type, "oauth")
+      assert.equal(typeof method.authorize, "function")
+      continue
+    }
     const t0 = Date.now()
     let flow
     try {
@@ -101,6 +108,10 @@ test("两种纯网络登录方式都在（不再读本机客户端），且 auth
     }
     assert.equal(typeof flow.callback, "function", `${method.label} 必须给 callback`)
     assert.equal(typeof flow.instructions, "string")
+    // prompt.type 必须是 magpie 认识的合法值（曾经被误写成一段密钥，导致粘贴登录挂掉）
+    for (const prompt of method.prompts ?? []) {
+      assert.ok(typeof prompt.type === "string" && ["text", "number", "select", "confirm"].includes(prompt.type), `prompt "${prompt.key}" 的 type 非法：${JSON.stringify(prompt.type)}`)
+    }
   }
 })
 

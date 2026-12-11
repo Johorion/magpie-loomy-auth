@@ -23,11 +23,23 @@ import { _pure } from "./pure.mjs"
 import { CHAT_TIMEOUT_MS, CLIENT_UA, ERROR_CODES } from "./constants.mjs"
 import { stripOfficialSoulPrompt } from "./prompt.mjs"
 import { chatTracingHeaders } from "./tracing.mjs"
-import { exhausted } from "./usage.mjs"
+import { createCooldown, createPacer, retryAfterMs } from "./pacing.mjs"
+import { exhausted, dailyExhausted } from "./usage.mjs"
 
 const { businessCode, isAuthErrorCode, prefersTagFormat, rewriteImagesToTags } = _pure
 
-export async function chatFetch({ input, init, credential, session, usageValue }) {
+// 出站节奏与 429 冷却：**模块级**共享（同一个 magpie 进程里所有账号共用这张表，
+// 按 session 分道）。实测依据见 src/pacing.mjs 顶部：
+// 逐账号串行发 10/10 全 200；同一账号 3 秒内 5 连发 5/5 全 429 —— 时序才是变量。
+const loomyPace = createPacer({ gapMs: 900, jitterMs: 300 })
+const loomyCooldown = createCooldown()
+
+/** 这个 session 还要冷却多久（毫秒）；0 = 可以发。 */
+export function coolingFor(session) {
+  return loomyCooldown.waitFor(String(session ?? ""))
+}
+
+export async function chatFetch({ input, init, credential, session, usageValue, lockPermanent = false }) {
   const request = input instanceof Request ? new Request(input, init) : null
   const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : (request?.url ?? "")
 
@@ -41,6 +53,20 @@ export async function chatFetch({ input, init, credential, session, usageValue }
   //    `code` 只能取 ERROR-CODES.md §3 词表（R2）：耗尽在宿主眼里就是「限流 / 冷却」，
   //    取 `rate_limited`（429 · 可退避 · 换号有救）。自造 `insufficient_points` 属于
   //    词表外的码 —— 宿主不认识就既不退避也不换号，CI 也会直接判失败。
+  // ④' 锁住永久积分：今日额度见底就拦，绝不让上游静默扣永久积分。
+  //     放在普通 exhausted 之前判 —— 普通闸看两池合计，永久积分 > 0 时不会拦。
+  if (lockPermanent && dailyExhausted(usageValue)) {
+    return jsonResponse(429, {
+      error: {
+        message: "已锁定永久积分：今日赠送额度已用完，本次未消耗永久积分。"
+          + "请在插件设置里关闭「锁住永久积分」，或换账号 / 等明日额度刷新。",
+        type: "rate_limit_error",
+        code: ERROR_CODES.rateLimited,
+        status: 429,
+      },
+    })
+  }
+
   if (usageValue && exhausted(usageValue)) {
     return jsonResponse(429, {
       error: {
@@ -127,8 +153,29 @@ export async function chatFetch({ input, init, credential, session, usageValue }
       incoming.set(key, value)
     }
   }
+  // 冷却期内直接短路上游：不再制造新的 429（否则越限越撞、越撞越限）。
+  // 回一个 429 + code: rate_limited，宿主据此退避或换号。
+  const cooling = loomyCooldown.waitFor(session)
+  if (cooling > 0) {
+    const seconds = Math.max(1, Math.ceil(cooling / 1000))
+    return jsonResponse(429, {
+      error: {
+        message: `Loomy 账号冷却中（上次被限流），${seconds} 秒后可重试`,
+        type: "rate_limit_error",
+        code: ERROR_CODES.rateLimited,
+        status: 429,
+      },
+    })
+  }
+
+  // 节奏 + 撞限流就冻结这个账号。
+  // ⚠ 原样返回 Response：不读 body、不转格式（否则流式首块会丢）。
   const sendOnce = (body) =>
-    fetch(target, { ...(init ?? {}), method, headers: incoming, body: body || undefined, signal })
+    loomyPace(String(session ?? ""), async () => {
+      const res = await fetch(target, { ...(init ?? {}), method, headers: incoming, body: body || undefined, signal })
+      if (res.status === 429 || res.status === 503) loomyCooldown.hold(String(session ?? ""), retryAfterMs(res))
+      return res
+    })
 
   let response
   try {

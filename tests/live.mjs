@@ -81,11 +81,7 @@ for (const key of keys) {
     console.log("   （本轮无需写回：凭据里的 quota 已是当前的）")
   }
 
-  // ③ 签到（幂等写端点，不消费额度）
-  const claim = await plugin.auth.checkin(async () => raw, { id: "loomy" })
-  console.log(`    checkin → ${JSON.stringify(claim)}`)
-  check("outcome 是契约合法值", LEGAL.includes(claim.outcome), `outcome=${claim.outcome}`)
-  check("outcome 不是 claimed/done 以外的东西", ["claimed", "done", "failed"].includes(claim.outcome))
+  // ③ 签到：已按用户要求删除该钩子，这里不再调用
 
   // ④ 模型目录（只读）
   const models = await plugin.provider.models({ models: {} }, { auth: raw })

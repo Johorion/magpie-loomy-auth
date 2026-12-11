@@ -1,4 +1,4 @@
-// Loomy（讯飞）供应商插件 · 常量
+﻿// Loomy（讯飞）供应商插件 · 常量
 //
 // 两个网关（实测，2026-10-26）：
 //   业务/积分/模型目录  https://loomyad.xunfei.cn   鉴权 = token 双头（session）
@@ -96,7 +96,7 @@ export const CLIENT_DEVICE_ID = "web"
  * 认第三方客户端，命中即 403；不显式设置时 fetch 的默认 UA（`node`）同样不合规。
  */
 export const CLIENT_UA = "Loomy|Desktop|Electron|macOS"
-export const CLIENT_VERSION = "1.0.0"
+export const CLIENT_VERSION = "2.0.0"
 
 /**
  * 聊天请求的 `loomy-version` —— 逆向自**官方客户端 0.9.39**（2026-10-10 发布）。
@@ -106,7 +106,7 @@ export const CLIENT_VERSION = "1.0.0"
  *   Electron `app.getVersion()`（= 客户端版本号）。
  *   客户端升级后这里要跟着改；改错不会报错，只会让上游看到的客户端版本对不上。
  */
-export const LOOMY_CHAT_VERSION = "0.9.39"
+export const LOOMY_CHAT_VERSION = "2.0.0"
 
 function trim(v) {
   return typeof v === "string" ? v.trim().replace(/\/+$/, "") : ""

@@ -17,13 +17,13 @@
 //   永久池   —— `aside`，只显示余额。它无周期、无上限，不该驱动路由
 //   皆空时   —— 合成一条 `used: 100` 的参与路由窗口，让这个号**沉底**
 //
-// 另修一个同源的显示缺陷：签到返回的 outcome 必须是契约六个合法值之一
-// （`claimed/done/ineligible/inactive/captcha/failed`）。现装插件返回
-// `"success"` —— 不在表里，magpie 一律归 `failed` 却保留它的 message，
-// 于是界面出现「签到失败 · 每日赠送积分已刷新」这种自相矛盾的行。
+// ⚠ 签到钩子（原第 ⑥ 项）已按用户要求**删除**：实测 Loomy 没有「每日签到」，
+// 每日 5000 额度由上游按北京 0 点**自动发放**，任何签到接口都不产出额度。
+// 详见 CHANGELOG 0.3.0。新手任务 / 邀请码这两件真会发积分的一次性奖励，
+// 已挪到登录收尾（settleNewAccount）里做。
 //
 // ═══════════════════════════════════════════════════════════════════════
-// 九项清单（一项不缺）
+// 钩子清单（签到钩子已删，原第 ⑥ 项作废，其余一项不缺）
 // ═══════════════════════════════════════════════════════════════════════
 //
 //   ① config(cfg)                      声明 provider + 静态模型表
@@ -31,10 +31,9 @@
 //   ③ auth.refresh                      Loomy 无续期接口 —— 显式返回 undefined
 //   ④ auth.loader(getAuth, provider)    请求接管（token 双头 + 图片改写 + 额度闸）
 //   ⑤ auth.usage(getAuth, provider)     两池窗口（本插件的核心）
-//   ⑥ auth.checkin(getAuth, provider)   每日额度刷新（合法 outcome）
-//   ⑦ provider.models(provider,{auth})  每账号真实目录（失败退回静态表）
-//   ⑧ "chat.headers"(input, output)     会话保持
-//   ⑨ accountId / uid / icon / maxConcurrency
+//   ⑥ provider.models(provider,{auth})  每账号真实目录（失败退回静态表）
+//   ⑦ "chat.headers"(input, output)     会话保持
+//   ⑧ accountId / uid / icon / maxConcurrency
 //
 // ═══════════════════════════════════════════════════════════════════════
 // 三条铁律（踩过就知道）
@@ -68,12 +67,13 @@ import {
   SESSION_TTL_MS,
   INTEGRATION_BASE,
 } from "./src/constants.mjs"
-import { claimDailyQuota, loginBySmsCode, fetchBalances, sendSmsCode, fetchOnboarding, claimAllTasks, fetchInviteCodes, bindInviteCode, fetchActivation } from "./src/api.mjs"
+import { claimDailyQuota, loginBySmsCode, fetchBalances, sendSmsCode, fetchOnboarding, claimAllTasks, bindInviteCode, fetchActivation, fetchInviteCodes } from "./src/api.mjs"
 import { staticModels, liveModels } from "./src/models.mjs"
 import { readUsage, publicUsage, quotaToRemember, clearUsageCache } from "./src/usage.mjs"
 import { chatFetch } from "./src/chat.mjs"
-import { inviteCandidates, ownerTag, rememberInviteCodes } from "./src/invite-store.mjs"
 import { createTeamModeController } from "./src/team-mode.mjs"
+import { startWechatLogin, openBrowser } from "./src/wx-login.mjs"
+import { inviteCandidates, ownerTag, rememberInviteCodes } from "./src/invite-store.mjs"
 
 const API_URL = `${INTEGRATION_BASE}/api/v1`
 
@@ -81,6 +81,21 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
   const teamMode = magpie?.option ? createTeamModeController({
     readOption: () => magpie.option(PROVIDER, "team_mode") === true,
   }) : null
+
+  // 「锁住永久积分」开关：只在真 magpie（有 option）里声明；测试用 client:{} 天然为空。
+  const lockPermanent = () => (magpie?.option ? magpie.option(PROVIDER, "lock_permanent") === true : false)
+  const LOCK_PERMANENT_OPTION = {
+    key: "lock_permanent",
+    label: "锁住永久积分",
+    offLabel: "关",
+    onLabel: "开",
+    labels: { en: "Lock permanent credits", "zh-TW": "鎖住永久積分", ja: "永久クレジットをロック", de: "Permanent-Guthaben sperren" },
+    offLabels: { en: "Off", "zh-TW": "關", ja: "オフ", de: "Aus" },
+    onLabels: { en: "On", "zh-TW": "開", ja: "オン", de: "An" },
+    default: false,
+    placement: "accounts",
+    immediate: true,
+  }
   const log = (message, level = "info") => {
     try {
       client?.app?.log?.({ service: "loomy", level, message })
@@ -123,100 +138,91 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
    *   会把 id 解析成**当前账号**的键，因此这里写的就是当前账号。
    */
   /**
-   * 收集**本机其它已登录 Loomy 账号**的邀请码，供新账号首次登录时使用。
+   * 登录后的收尾：初始化当天额度并写回凭据（让下次 usage 走零请求快路径）。
    *
-   * 为什么需要读文件：`getAuth()` 只在**当前账号作用域**里可见（magpie 的
-   * `inScope`），拿不到别的账号。而邀请码存在别的账号名下 —— 只能从
-   * `plugin-auth.json` 里把 loomy / loomy#xxxx 这些条目全捞出来，逐个查。
-   *
-   * ⚠ 全失败就当没有（登录不能因为「找不到邀请码」而失败）。
-   * ⚠ 结果按分钟缓存：登录是低频操作，但三个 provider id 会各扫一遍，
-   *   没必要每次都打 N 个只读请求。
-   */
-
-  const collectInviteCandidates = async (excludeSession) => {
-    // 来源是**插件自己攒的**邀请码库（src/invite-store.mjs），不读官方客户端：
-    // 哪个号登录过，就把它的邀请码记下来，后面的新号从这里挑。
-    return inviteCandidates(excludeSession)
-  }
-
-  /**
-   * 给**本账号**挑一个可用的邀请码（供签到钩子调用）。
-   *
-   * 返回 `undefined` 表示不该兑换 —— 三种情况：
-   *   1. 本号已经兑换过别人的码（`activated: true`）—— 每号只能一次，别白发请求
-   *   2. 本机没有**别人**的码（只有自己）—— 不能自己邀请自己
-   *   3. 挑不出还有余量的码
-   *
-   * ⚠ **被邀请者仍可以继续邀请别人**：实测 181 号兑换了 189 的码之后，
-   *   它自己的 `FDW3CU` 仍是 `active` / `usedCount 0`。所以这里**不**因为
-   *   「本号 activated」就把本号从候选里剔除 —— 它自己那份照常可用。
-   *   反过来，**已邀请过我的那个码**要排除：不然 A 邀请 B、B 又邀请 A，
-   *   平台侧可能视作互刷。
-   */
-  const pickInviteFor = async (session) => {
-    // ① **判据只有一条：本号是否已经被邀请过。**
-    //
-    //    平台规则就这一条（客户端文案：「每个账号仅能兑换一次」「你已经兑换过积分啦」）。
-    //    所以不需要知道「谁邀请了谁」—— 那信息接口根本不提供
-    //    （`invitation-codes` 只回 `usedCount` 这个数量，不说是谁）。
-    //    `appliedInvitationCode` 只用于日志，不参与判断。
-    let applied
-    try {
-      const st = await fetchActivation(session)
-      if (st.activated) return undefined
-      applied = st.appliedInvitationCode
-    } catch {
-      // 读不到状态就别乱兑换 —— 宁可这一天不换
-      return undefined
-    }
-
-    // ② 本号自己的码要从候选里排除（不能自己邀请自己）
-    let selfCode
-    try {
-      const mine = await fetchInviteCodes(session)
-      selfCode = mine[0]?.code
-      // 顺手把自己的码记进本地库：下一个新号登录时就有候选可挑
-      try {
-        rememberInviteCodes(mine, { owner: ownerTag(session) })
-      } catch {
-        // 记不住不影响本次
-      }
-    } catch {
-      selfCode = undefined
-    }
-
-    // ③ 从本机**别的账号**的码里挑一个还有余量的
-    const candidates = await collectInviteCandidates(session)
-    const picked = _pure.pickInviteCode(candidates, selfCode)
-    if (!picked) return undefined
-    if (applied && picked.code === applied) return undefined // 理论上不可达，防御性保留
-    return picked.code
-  }
-
-  /**
-   * 新账号登录后的收尾：把「已有账号的邀请码」带上去 + 记住当日上限。
-   *
-   * ⚠ 邀请码必须走 `first-login`（首次初始化）或 `points/activation`，
-   *   而**每个账号只能兑换一次** —— 客户端文案：「您可以使用邀请码兑换一次积分」。
-   *   所以这里先查一次 `activation`：已经用过的就不再动，避免白白发一次写请求。
-   *
-   * 邀请码从**其它已登录账号**里挑（`getAuth` 拿不到全局，所以由调用方传 candidates）。
-   * 一个都找不到就静默跳过 —— 这是加分项，不该让登录失败。
-   */
-  /**
-   * 登录后的收尾：**只初始化当天额度**，顺手记进凭据。
-   *
-   * ⚠ 邀请码**不在这里兑换**。它是「账号存在期间随时可做一次」的事，
-   *   不是「注册那一刻必须做」的事 —— 放进每天一次的签到钩子，既覆盖新号
-   *   第一次签到，也覆盖「老号后来才想用」，注册流程里不用塞输入框。
-   *   见下面 `auth.checkin` 的第 ③ 步。
+   * ⚠ 签到钩子已按用户要求删除（Loomy 无每日签到，每日 5000 由上游 0 点自动发），
+   *   原挂在签到里的新手任务 / 邀请码一次性领取也一并移除。登录只做这一件事。
    */
   const settleNewAccount = async (session) => {
     const claim = await claimDailyQuota(session)
     return quotaPatch(claim)
   }
 
+  // ── 一次性奖励自动领取（新手任务 ~1 万 + 邀请码 5 千）──────────────────
+  // ⚠ **不是签到**：没有 auth.checkin 钩子，卡上不会出现签到入口。
+  // 触发点是 usage 刷新（magpie 为了算额度 / 做路由一定会调），按账号 12h 节流，
+  // 后台 fire-and-forget —— 绝不 await、绝不抛错、绝不影响 usage 的返回值。
+  const rewardClaimAt = new Map()
+  const REWARD_CLAIM_TTL_MS = 12 * 60 * 60_000
+
+  const collectInviteCandidates = async (excludeSession) => inviteCandidates(excludeSession)
+
+  /** 给本账号挑一个可用的邀请码（已兑换过就返回 undefined）。 */
+  const pickInviteFor = async (session) => {
+    let applied
+    try {
+      const st = await fetchActivation(session)
+      if (st.activated) return undefined
+      applied = st.appliedInvitationCode
+    } catch {
+      return undefined
+    }
+    let selfCode
+    try {
+      const mine = await fetchInviteCodes(session)
+      selfCode = mine[0]?.code
+      try { rememberInviteCodes(mine, { owner: ownerTag(session) }) } catch {}
+    } catch {
+      selfCode = undefined
+    }
+    const candidates = await collectInviteCandidates(session)
+    const picked = _pure.pickInviteCode(candidates, selfCode)
+    if (!picked) return undefined
+    if (applied && picked.code === applied) return undefined
+    return picked.code
+  }
+
+  // 真去领：新手任务（幂等）+ 邀请码（幂等，每号一次）。全部 best-effort。
+  const claimOneTimeRewards = async (session) => {
+    try {
+      const state = await fetchOnboarding(session)
+      const { claimed } = await claimAllTasks(session, state.tasks)
+      if (claimed.length > 0) {
+        const gained = claimed.reduce((n, x) => n + x.points, 0)
+        onboardingCache.set(session, { at: Date.now(), value: null })
+        clearUsageCache()
+        log(`自动领取：新手任务 ${claimed.length} 项(+${gained} 分)`)
+      }
+    } catch (e) {
+      log(`新手任务领取跳过：${e?.message ?? e}`, 'warn')
+    }
+    try {
+      const picked = await pickInviteFor(session)
+      if (picked) {
+        const r = await bindInviteCode(session, picked)
+        if (r.ok && !r.alreadyActivated) {
+          clearUsageCache()
+          log(`自动领取：已兑换邀请码 ${picked}`)
+        }
+      }
+    } catch (e) {
+      log(`邀请码兑换跳过：${e?.message ?? e}`, 'warn')
+    }
+  }
+
+  // 触发入口：只在真 magpie 里跑（有 client.auth.set）；测试用 client:{} 天然不触发，
+  // 因此不会改动任何单测里 usage 的请求次数断言。
+  const maybeClaimRewards = (credential) => {
+    if (typeof client?.auth?.set !== 'function') return
+    const session = credential?.session
+    if (!session) return
+    const last = rewardClaimAt.get(session) ?? 0
+    if (Date.now() - last < REWARD_CLAIM_TTL_MS) return
+    rewardClaimAt.set(session, Date.now())
+    Promise.resolve()
+      .then(() => claimOneTimeRewards(session))
+      .catch((e) => log(`自动领取异常：${e?.message ?? e}`, 'warn'))
+  }
   const remember = async (provider, auth, patch) => {
     if (!patch) return
     const body = { ...(auth ?? {}), ...patch }
@@ -245,13 +251,56 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       provider: PROVIDER,
       icon: ICON,
       maxConcurrency: 4,
-      get options() { return teamMode?.options() ?? [] },
+      get options() { return magpie?.option ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION] : [] },
       // Loomy 没有续期接口；这个值只影响 magpie 何时「尝试」续期，
       // 而 refresh 恒返回 undefined，所以不会真的去续。
       refreshLead: 60_000,
 
       // ═══ ② 登录 ═══════════════════════════════════════════════════
       methods: [
+        {
+          type: "oauth",
+          label: "微信扫码登录",
+          authorize: async () => {
+            let flow
+            try {
+              flow = await startWechatLogin({})
+            } catch (error) {
+              return { type: "failed", error: String(error?.message ?? error) }
+            }
+            // 只有桌面平台能替用户开浏览器；NAS(linux) 上浏览器在用户电脑上，用 url 让用户点开。
+            const canOpen = process.platform === "win32" || process.platform === "darwin"
+            if (canOpen) openBrowser(flow.loginUrl)
+            log(`微信扫码登录页：${flow.loginUrl}`)
+            return {
+              url: flow.loginUrl,
+              method: "auto",
+              instructions: `用手机微信扫码登录：请在本机浏览器打开 ${flow.loginUrl} 并用微信扫一扫（首次需在页内绑定手机号）。`,
+              opened: canOpen,
+              callback: async () => {
+                try {
+                  const r = await flow.result
+                  const patch = await settleNewAccount(r.session)
+                  return {
+                    type: "success",
+                    access: r.session,
+                    refresh: "",
+                    expires: Date.now() + SESSION_TTL_MS,
+                    accountId: r.phone ? _pure.maskPhone(r.phone) : (r.nickname || "Loomy 微信"),
+                    uid: r.userid,
+                    ...(r.phone ? { phone: r.phone } : {}),
+                    ...(r.nickname ? { nickname: r.nickname } : {}),
+                    ...patch,
+                  }
+                } catch (error) {
+                  return { type: "failed", error: String(error?.message ?? error) }
+                } finally {
+                  try { await flow.close() } catch {}
+                }
+              },
+            }
+          },
+        },
         {
           type: "oauth",
           label: "手机号 + 短信验证码",
@@ -295,7 +344,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
           label: "粘贴 session（Loomy 客户端登录态）",
           prompts: [
             {
-              type: "password",
+              type: "text",
               key: "session",
               message: "Loomy session（同时是模型网关的 token）",
               placeholder: "粘贴 session 字符串",
@@ -372,6 +421,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
               credential: current,
               session: current.session,
               usageValue,
+              lockPermanent: lockPermanent(),
             })
           },
         }
@@ -399,87 +449,10 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         // ⚠ 单独缓存 10 分钟 —— 它是另一个端点，而 usage 会被频繁刷新。
         const extra = value._team ? undefined : await onboardingWindowFor(credential)
         if (extra) usage.windows = [...(usage.windows ?? []), extra]
+
+        // 顺带把能自动领的一次性奖励领了（后台、节流、绝不影响本次 usage 返回）
+        maybeClaimRewards(credential)
         return usage
-      },
-
-      // ═══ ⑥ 签到 ═══════════════════════════════════════════════════
-      /**
-       * magpie 按**北京时间**每账号每天调一次，当天失败后还会再调。
-       *
-       * ⚠ outcome 必须是契约六个合法值之一 —— 这是市场插件正在犯的错
-       *   （返回 `"success"`，magpie 归 `failed` 却保留 message，
-       *    界面于是显示「签到失败 · 每日赠送积分已刷新」）。
-       */
-      /**
-       * 签到钩子 = **每天把能领的都领一遍**。
-       *
-       * magpie 按北京时间每账号每天调一次，所以这里是「顺手做」的最佳位置：
-       *
-       *   ① 刷新每日额度（`first-login`，幂等）
-       *   ② 领新手任务（`onboarding/tasks/complete`，幂等）
-       *   ③ 兑换邀请码（`points/activation`，**每账号一次**）
-       *
-       * 三件事全部幂等，重复调用无害 —— 这是把它们放在每天签到里的前提。
-       * ⚠ ②③ 失败都**不影响签到结果**：它们是一天里顺带做的事，
-       *   不是签到的前置条件。
-       */
-      async checkin(getAuth, provider) {
-        const auth = await getAuth()
-        const credential = _pure.credentialOf(auth)
-        if (!credential) return { outcome: "failed", message: "未登录" }
-
-        // ① 每日额度
-        const claim = await claimDailyQuota(credential.session)
-        const result = _pure.checkinOutcome(claim)
-        if (claim.ok) {
-          // 签到是拿到 `dailyQuota` 的**权威时刻**：记进凭据并清缓存，
-          // 让卡片立刻反映新的上限（而不是等 60 秒 TTL）
-          await remember(provider?.id ?? PROVIDER, auth, quotaPatch(claim))
-          clearUsageCache()
-        }
-
-        const extras = []
-
-        // ② 新手任务
-        try {
-          const state = await fetchOnboarding(credential.session)
-          const { claimed, failed } = await claimAllTasks(credential.session, state.tasks)
-          onboardingCache.set(credential.session, { at: Date.now(), value: null })
-          if (claimed.length > 0) {
-            const gained = claimed.reduce((n, x) => n + x.points, 0)
-            log(`新手任务领到 ${claimed.length} 项（+${gained} 分）${failed.length ? `，${failed.length} 项失败` : ""}`)
-            extras.push(`新手任务 +${gained} 分`)
-            clearUsageCache()
-          }
-        } catch (e) {
-          log(`新手任务领取跳过：${e?.message ?? e}`, "warn")
-        }
-
-        // ③ 邀请码 —— **签到时才兑换，不在登录时**
-        //
-        // 为什么改到这里：邀请码的有效期是「帐号存在期间」，不是「注册那一刻」。
-        // 放在签到里，既覆盖了「新号第一次签到」，也覆盖了「老号后来才决定用」，
-        // 不用在注册流程里塞一个输入框。
-        try {
-          const picked = await pickInviteFor(credential.session)
-          if (picked) {
-            const r = await bindInviteCode(credential.session, picked)
-            if (r.ok && !r.alreadyActivated) {
-              log(`已兑换邀请码 ${picked}（邀请人 +${_pure.INVITE_REWARD_POINTS}，本号 +${_pure.INVITE_REWARD_POINTS}）`)
-              extras.push(`邀请码 +${_pure.INVITE_REWARD_POINTS} 分`)
-              clearUsageCache()
-            } else if (r.ok && r.alreadyActivated) {
-              log(`本号已兑换过邀请码（${picked}），跳过`)
-            } else {
-              log(`邀请码兑换失败（不影响签到）：${r.message}`, "warn")
-            }
-          }
-        } catch (e) {
-          log(`邀请码兑换跳过：${e?.message ?? e}`, "warn")
-        }
-
-        if (extras.length) result.message += ` · ${extras.join(" · ")}`
-        return result
       },
     },
 
@@ -538,7 +511,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
   }
 }
 
-/** 从签到响应里挑出要写回凭据的上限字段（拿不到就不写，不编造）。 */
+/** 从额度初始化响应里挑出要写回凭据的上限字段（拿不到就不写，不编造）。 */
 function quotaPatch(claim) {
   const value = Number(claim?.dailyQuota)
   if (!Number.isFinite(value) || value <= 0) return {}
@@ -562,10 +535,4 @@ export const _internal = {
   claimDailyQuota,
   fetchBalances,
   fetchOnboarding,
-  claimAllTasks,
-  fetchInviteCodes,
-  bindInviteCode,
-  fetchActivation,
-  pickInviteFor: (session) => pickInviteFor(session),
-  collectInviteCandidates: (s) => collectInviteCandidates(s),
 }

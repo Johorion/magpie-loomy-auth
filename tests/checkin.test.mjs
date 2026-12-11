@@ -12,9 +12,12 @@ const LEGAL = ["claimed", "done", "ineligible", "inactive", "captcha", "failed"]
 
 // ── 签到 outcome ────────────────────────────────────────────────────
 
-test("幂等（alreadyProcessed）必须是 done，不是 claimed —— 否则用户以为每天都真的加额度", () => {
+// 2026-12-11 十个真号实测：Loomy 的每日 5000 由上游 0 点自动发放，签到不产出额度。
+// 所以 alreadyProcessed（一次性注册端点「已领过」）必须如实报 inactive（无签到在跑），
+// 以前报 done「今日额度已刷新」是假成功。
+test("幂等（alreadyProcessed）如实报 inactive，不许假装 done/claimed", () => {
   const r = checkinOutcome({ ok: true, alreadyProcessed: true, dailyQuota: 5000, dailyBalance: 4802 })
-  assert.equal(r.outcome, "done")
+  assert.equal(r.outcome, "inactive")
   assert.match(r.message, /4802/)
 })
 
@@ -319,7 +322,7 @@ test("验证要求优先于 alreadyProcessed（两字段同时出现时也不能
 })
 
 test("没有验证要求时行为不变（回归）", () => {
-  assert.equal(pure.checkinOutcome({ ok: true, alreadyProcessed: true, dailyQuota: 5000, dailyBalance: 4950 }).outcome, "done")
+  assert.equal(pure.checkinOutcome({ ok: true, alreadyProcessed: true, dailyQuota: 5000, dailyBalance: 4950 }).outcome, "inactive")
   assert.equal(pure.checkinOutcome({ ok: true, alreadyProcessed: false, dailyQuota: 5000, dailyConsumed: 0 }).outcome, "claimed")
   assert.equal(pure.checkinOutcome({ ok: false, message: "x" }).outcome, "failed")
 })

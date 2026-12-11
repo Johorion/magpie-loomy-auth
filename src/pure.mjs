@@ -735,14 +735,23 @@ function checkinOutcome(raw) {
       message: "需要人机验证：请到 Loomy 官方客户端完成一次签到，之后插件会恢复正常",
     }
   }
+  // ⚠ 2026-12-11 十个真号实测：`alreadyProcessed: true` 是「一次性注册奖励
+  //   已经领过」的标志，**不是「今天签到过了」**。Loomy 的每日 5000 额度由上游
+  //   按北京 0 点自动发放，不经过任何签到接口：
+  //     · 今天零使用、零流水的 8 个号，dailyBalance 全是 5000；
+  //     · 主号 00:01 就在扣 daily（本插件 09:02 才跑签到）；
+  //     · daily-check-in 被 403 拒的 3 个号，额度照样 5000；
+  //     · 调 daily-check-in 后余额 Δ=0；账本里从无「每日 +5000」入账。
+  //   ⇒ 以前这里报「今日额度已刷新」是**假成功**（插件根本没刷新任何东西）。
+  //     现在如实报 `inactive`（契约六值之一，含义「没有签到在跑」），不再谎报。
   if (raw?.alreadyProcessed === true) {
     const quota = num(raw?.dailyQuota, undefined)
     const balance = num(raw?.dailyBalance, undefined)
     return {
-      outcome: "done",
+      outcome: "inactive",
       message: quota === undefined
-        ? "今日额度已刷新"
-        : `今日额度已刷新（${balance ?? 0}/${quota} 积分）`,
+        ? "Loomy 无需签到：每日 5000 额度由上游按北京 0 点自动发放"
+        : `Loomy 无需签到：每日 5000 额度由上游自动发放（今日 ${balance ?? 0}/${quota} 积分）`,
     }
   }
   // 首次处理：本次新发放的额度 = quota - consumed（两个都缺时不编造）

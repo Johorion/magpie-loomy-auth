@@ -166,3 +166,31 @@ export function exhausted(value) {
 export function clearUsageCache() {
   cache.clear()
 }
+
+/**
+ * 「锁住永久积分」时的热路径闸：**只看今日赠送额度**，不看永久积分。
+ *
+ * 为什么要单独一个判据：Loomy 今日 5000 用完后，上游会**静默继续扣永久积分
+ * 且不报错**（见 loomy-balance-rank 的实测说明）。普通 `exhausted` 看的是
+ * 两池合计，永久积分 > 0 时不会拦 → 请求照发 → 永久积分被烧。
+ * 锁定时改用本函数：今日额度见底就拦，等于「永久积分不参与」。
+ *
+ * 读不到今日额度（上限未知的 aside 窗口）时**放行** —— 与 exhausted 同一
+ * 保守取向：宁可让上游报一次错，也不要因为本地没数就挡死一个好号。
+ */
+export function dailyExhausted(value) {
+  if (!value || value.error) return false
+  if (value._team) {
+    const { remaining } = value._team
+    return Number.isFinite(remaining) && remaining <= USAGE_LEAD_POINTS
+  }
+  const windows = Array.isArray(value.windows) ? value.windows : []
+  const w = windows.find((x) => x?.name === "今日积分")
+  if (!w) return false
+  const used = Number(w.used)
+  if (Number.isFinite(used) && used >= 100) return true
+  if (Number.isFinite(w.limit) && Number.isFinite(w.amount)) {
+    return w.limit - w.amount <= USAGE_LEAD_POINTS
+  }
+  return false
+}

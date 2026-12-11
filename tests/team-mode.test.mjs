@@ -144,8 +144,8 @@ test("多账号隔离团队目标", async () => {
   await s.controller.sync(credential("two"), s.fetcher) // 只有账号二被拨到团队
   assert.equal(s.current, "other")
 })
-test("旧宿主隐藏设置，不新增登录方式", async () => {
+test("旧宿主隐藏设置（无 magpie → options 为空）", async () => {
   const p = await LoomyAuthPlugin({})
   assert.deepEqual(p.auth.options, [])
-  assert.equal(p.auth.methods.length, 2) // 只剩短信 / 粘贴两条纯网络登录
+  assert.equal(p.auth.methods.length, 3) // 微信扫码 / 短信 / 粘贴三条纯网络登录
 })

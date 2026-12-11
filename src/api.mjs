@@ -571,3 +571,61 @@ export async function bindInviteCode(session, inviteCode, deviceId, fetcher = fe
     return { ok: false, message: String(error?.message ?? error).slice(0, 200) }
   }
 }
+
+// ════════════════════════════════════════════════════════════════════
+// 微信扫码登录（thirdAccount/bind/*，同为 HMAC-SHA1 签名 POST）
+// ════════════════════════════════════════════════════════════════════
+// 客户端 account-service.js 的 4 步：
+//   1. bind/auth(code)   → { bind, rcode }（bind=1 已绑手机号 → 直接 skip）
+//   2. bind/sendMsg(rcode, phone)         → msgid
+//   3. bind/checkCode(rcode, code, msgid) → session + userid + phone
+//   4. bind/skip(rcode)                   → session + userid
+// ⚠ 微信 code 只在第 1 步用一次，后三步只用 rcode。
+
+export async function bindThirdAccount(code, fetcher = fetch) {
+  const payload = await signedPost("/login/thirdAccount/bind/auth", { tcode: { code }, type: "wx" }, "微信授权", fetcher)
+  const d = payload?.data ?? {}
+  const rcode = typeof d.rcode === "string" ? d.rcode.trim() : ""
+  if (!rcode) throw httpError(502, "微信授权响应缺少 rcode")
+  return {
+    bind: d.bind === 1 ? 1 : 0,
+    rcode,
+    nickname: typeof d.nickname === "string" && d.nickname ? d.nickname : undefined,
+  }
+}
+
+export async function bindSkip(rcode, fetcher = fetch) {
+  const payload = await signedPost("/login/thirdAccount/bind/skip", { rcode, expire: 14 * 24 * 3600 }, "微信登录", fetcher)
+  const d = payload?.data ?? {}
+  const session = typeof d.session === "string" ? d.session.trim() : ""
+  const userid = typeof d.userid === "string" ? d.userid.trim() : ""
+  if (!session) throw httpError(502, "微信登录响应缺少 session")
+  return { session, userid }
+}
+
+export async function bindSendMsg(rcode, phone, fetcher = fetch) {
+  const payload = await signedPost(
+    "/login/thirdAccount/bind/sendMsg",
+    { rcode, phone: _pure.normalizePhone(phone), ccode: "86", expire: 300 },
+    "绑定验证码",
+    fetcher,
+  )
+  const msgid = pickMsgid(payload)
+  if (!msgid) throw httpError(502, "绑定手机号响应缺少 msgid")
+  return msgid
+}
+
+export async function bindCheckCode(rcode, mcode, msgid, fetcher = fetch) {
+  const payload = await signedPost(
+    "/login/thirdAccount/bind/checkCode",
+    { rcode, mcode: _pure.normalizeCode(mcode), msgid, expire: 14 * 24 * 3600 },
+    "绑定登录",
+    fetcher,
+  )
+  const d = payload?.data ?? {}
+  const session = typeof d.session === "string" ? d.session.trim() : ""
+  const userid = typeof d.userid === "string" ? d.userid.trim() : ""
+  const phone = typeof d.phone === "string" ? d.phone.trim() : ""
+  if (!session) throw httpError(502, "绑定登录响应缺少 session")
+  return { session, userid, phone }
+}

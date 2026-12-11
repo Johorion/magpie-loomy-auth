@@ -109,5 +109,10 @@ export function chatTracingHeaders(input = {}) {
     "loomy-version": LOOMY_CHAT_VERSION,
     // 会话亲和（官方 opencode 路径必带）—— 直接决定前缀缓存能否命中
     ...(affinity ? { "x-session-affinity": affinity } : {}),
+    // 桌面版 2.0.0 的客户端标识。逆向自 `resources/app/src/adapters/models/
+    // client-identity.js`：`X-Loomy-Client: loomy-desktop/<app.getVersion()>`，
+    // 是 Core 侧请求指纹的一部分（`loomy-core docs/2026-11-27-desktop-client-fingerprint.md`）。
+    // 旧版插件完全没有这两个头 —— 上游看到的是「一个不带客户端名字的请求」。
+    "X-Loomy-Client": `loomy-desktop/${LOOMY_CHAT_VERSION}`,
   }
 }

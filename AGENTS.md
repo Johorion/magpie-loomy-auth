@@ -55,11 +55,11 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 4 | 界面上额度占比是编的 | 今日上限未知时 → `aside` + `used: 0`，显示「N 积分剩余（今日上限未知）」。宁可降级也不谎报占比 | internals 同上 |
 | 5 | 签到界面出现「签到失败 · 每日赠送积分已刷新」这种自相矛盾的行 | `outcome` 必须是契约六值之一（`claimed`/`done`/`ineligible`/`inactive`/`captcha`/`failed`）。返回 `"success"` 会被归为 failed **但保留 message** | internals 同上 |
 | 6 | 额度读数慢、拖慢整张卡片 | 个人热路径用 `/api/v1/points/balance`；团队模式用 `identity` + `team-points/balance` 并按账号缓存，不翻个人流水 | internals 协议要点 |
-| 7 | 「今天已领」被显示成「刚领到」 | `POST /points/first-login` 幂等，判据是 `alreadyProcessed`；「今天已领」必须是 `done`，不是 `claimed` | internals 协议要点 |
+| 7 | 签到报「今日额度已刷新」但其实一分没动 / 卡上还挂着假签到入口 | **Loomy 没有每日签到**：每日 5000 由上游按北京 0 点**自动发放**，任何签到接口都不产出额度。**已彻底删除 `auth.checkin` 钩子**（magpie 的 `checkin: false` → 卡上不再显示签到入口）。历史实测：零使用号也是 5000、主号 00:01 就扣 daily、403 拒的号额度也满、`daily-check-in` Δ=0、账本无「每日 +5000」；`points/first-login` 只是**一次性注册奖励**端点。**0.3.1 起**：新手任务/邀请码的一次性自动领取改挂 `auth.usage` 刷新（按号 12h 节流、后台 fire-and-forget），仍无签到入口 | `index.mjs`（无 `auth.checkin`，有 `maybeClaimRewards`）· CHANGELOG 0.3.0/0.3.1 |
 | 8 | 频繁刷新把上游打烦 / 触发限流 | token 刷新要**节流**，不能每次都打 | internals 协议要点 |
 | 9 | 邀请奖励的数字对不上 | 实测邀请双方**各得 5000**，不是 2000 | internals 协议要点 |
 | 10 | 拿别的账号的凭据去请求，串号 | `getAuth()` 只在当前账号作用域（magpie 的 `inScope`）可见，拿不到别的账号 | internals 协议要点 |
-| 11 | 以为能给「锁定永久积分」加个开关 | 不需要 —— 永久池恒 `aside`，magpie 只在其它号都不可用时才用它，已经是「优先别烧永久积分」 | internals 已知取舍 |
+| 11 | 想「锁住永久积分」、一分都不许烧 | 0.4.0 已实现开关 `lock_permanent`（默认关）。旧观点「不需要，永久池 aside 就够」只保证**优先不烧**、不保证**绝不烧** —— 上游今日额度用完后会**静默扣永久积分**。开启后 `chatFetch` 用 `dailyExhausted`（只看今日额度）本地拦 429，不再发上游。判据：`node --test tests/lock.test.mjs` | CHANGELOG 0.4.0 · `src/usage.mjs` `dailyExhausted` · `src/chat.mjs` |
 | 12 | `magpie plugin add xxx.tgz` 装不上 | 它把 tgz 当 JS 模块 `import()`；本地包走 `plugins.json` + `plugins/package.json` 登记 | internals 从本地 tgz 安装 |
 | 13 | 改了代码重装，行为没变 | 同版本号重打包命中 bun 缓存 —— 必须 bump `version`；另外「装完要不要重启」实测**不必需**，但触发机制未查明 | internals 从本地 tgz 安装 |
 | 14 | npm 上装到了别人的包 | 本仓库 **npm 包名 ≠ 仓库名**：npm 是 `magpie-plugin-loomy-auth`，仓库是 `magpie-loomy-auth`。加 `-plugin-` 段就是为了避开撞名 | internals 从本地 tgz 安装 |
@@ -69,13 +69,14 @@ curl -s "https://usemagpie.ai/api/latest?channel=stable" | grep -o '"version":"[
 | 18 | **菜单里的模型能选、也在回话，但不是你要的那个**（响应 `model` 对不上） | 判据：请求 200 但响应 `model` 与 `api.id` 不同 ⇒ 上游静默回退到 `spark-x2.6`。**上游删除模型时不报错**（2.0.0 删了 MiniMax-M3/Kimi-k2.6/qwen-3.8-max/mimo-v2.5/spark-x）。规则：活目录拉成功时**只**补 `auto`，其余以上游为准；dated 判定用清单（id 换过 v4→v4.1）。判据：`node --test tests/model-version.test.mjs` | `src/models.mjs` · internals §9 §10 |
 | 23 | **视频模型出现在对话模型列表里，选中就 404「该模型暂未开放」** | 上游把 `seedance-*` 的 `type` 标成了 `chat`，但 `capabilities.output_modalities` 只有 `["video"]`。判据：`output_modalities` 不含 `text` ⇒ 不是对话模型，跳过。`type` 是上游自己标错过的字段，输出模态才可信。判据：`node --test tests/model-version.test.mjs` | `src/pure.mjs` · internals §10 |
 | 24 | **上游换了 dated id，插件就把固定版入口藏起来** | dated 判定不许死认单一历史 id。实测换过两次：`deepseek-v4-flash-1017`（v4）→ `deepseek-v4.1-flash-1017`（v4.1，2.0.0 起）。判据：`DEEPSEEK_DATED_IDS` 是清单，`isDatedDeepSeek()` 认整张表 | `src/models.mjs` · internals §10 |
-| 25 | 签到显示成功、但额度没变 / 第二天余额还是原地 | 上游 2026-12-04 起对**发积分**的端点加了极验人机验证（`rewardProtection.rewardVerification`）。插件不绕过（`pass_token` 是极验私钥签的，伪造不了），只把它映射成契约里的 `captcha` 并提示去客户端完成。判据：`node --test tests/checkin.test.mjs` | `src/api.mjs` · `src/pure.mjs` · internals §11 |
+| 25 | 签到显示成功、但额度没变 | **Loomy 无每日签到**（每日 5000 上游自动发），签到钩子已按用户要求**删除**，不再有假成功。对**发一次性积分**的端点（注册奖励/邀请），上游 2026-12-04 起加极验人机验证（`rewardProtection.rewardVerification`），插件不绕过、映射成 `captcha`。注意 0.3.0 后插件不再自动领新手任务/邀请码 | CHANGELOG 0.3.0 · internals §11 |
 | 26 | 业务日刚滚过，`今日积分` 显示「N 积分剩余（今日上限未知）」、**没有占比也没有倒计时**，临期页也不提醒你去用；用掉一点之后自己恢复正常 | 今天还没消耗的号，`fetchDailyLedger` 的收尾判据（要同时见到今天和更早的 daily 行）永不成立 → 翻满 6 页仍 `partial` → 上限推不出来；而 `windowsOf` 又把 `resetsAt` 绑在 `quota.cycleDate` 上，于是一起丢。修法两处：`resetsAt` 无条件给（重置时刻与上限无关）；首页「最新 daily 行早于今天」⇒ `consumed=0` 且标 `emptyDay`/`derived-empty`、**不写回凭据**。判据：`node --test tests/ledger.test.mjs tests/semantics.test.mjs` | `src/api.mjs` · `src/pure.mjs` · `src/usage.mjs` · internals §12 · issue #31 |
 | 19 | **聊天请求首字几十秒、`504 延迟未开始`、偶发 `503 该模型服务暂时不可用`**；抓包看请求「什么错都没有，就是很慢」 | 官方客户端 0.9.39 对 `/chat/completions` 必带 `traceparent`（W3C `00-<32hex>-<16hex>-01`）+ `ChatId`/`MsgId`/`TurnId`/`InvokeOrigin`/`X-Loomy-Request-Purpose`/`loomy-version`，官方源码注释写明**缺 traceparent 会挂死**。判据：`node tests/chat-tracing.test.mjs` 全绿，且真实请求带 `loomy-version` 头。⚠ 补头是协议对齐，**不会让上游拥塞变快** —— 2026-11-18 的 503 是 1017 后端容量问题（同时段 GLM 26s、MiniMax 15s，只有 1017 要 12~144s） | `src/tracing.mjs` · internals「聊天请求的协议面」 |
 | 20 | **「Loomy 转云端 agent 后插件全废了」**：请求随机 503 / 150 秒后 504 / 首字几十秒，看起来像插件坏了 | 先看 503 的 body：`{"error":{"type":"no_provider_error","metadata":{"provider_name":"venus"}}}` 或 `openresty` 的 `504 Gateway Time-out` ⇒ **上游可调度实例为 0 或网关超时**，不是鉴权（鉴权失败是 `100002`/401）。判据：同时段换模型对照即可（2026-11-20 实测 1017 有时 1.6s 有时 150s，`auto` 会落到当时可用的那个）。⚠ 该次「更新」**没有新客户端**（`latest.yml` 仍 0.9.39）也**没有新端点**（`/api/v1/agent/*` 全 404）；工具调用仍可用（`finish_reason: tool_calls`），基础模型也没有 Loomy 人设（它自称讯飞星火） | `docs/internals.md`「2026-11-20 上游变化」 |
 
 | 21 | 团队账号卡片显示个人余额，个人钱包空时误挡企业请求 | 先读服务端 `currentTeamId`，共享池与成员每日限额独立显示；任一耗尽参与路由，团队上限不覆盖个人签到凭据。判据：`node --test tests/team-usage.test.mjs` | internals「团队身份、共享池与成员每日额度」 |
 | 22 | 个人 / 团队选择不生效，或个人模式下成员选项消失 | `team_mode` 在 `models` 缓存命中前读；按 active 成员资格显示设置，false / true 显示个人 / 团队；POST 后校验并清 usage 缓存，usage 始终只读。判据：`node --test tests/team-mode.test.mjs` | internals「在 Magpie 内实际切换身份」 |
+| 27 | 微信扫码登录点了没反应 / 没有二维码 | 扫码登录要起一个 `127.0.0.1:随机端口` 的本地二维码页（`src/wx-login.mjs`）+ 用系统浏览器打开（`openBrowser`）；**NAS 部署时**（检测到 `MAGPIE_PUBLIC_URL`）必须绑 `0.0.0.0:4399` 并用 NAS 局域网地址（`http://192.168.5.14:4399/wechat/qr`），否则 127.0.0.1 在容器里、用户电脑打不开；端口用 `LOOMY_WX_LOGIN_PORT` 覆盖。若浏览器没弹，`instructions` 里给了 url 可手动打开。微信 code 靠**长轮询**（`pollOnce`，405 带 code）拿，官方回调页 404 不影响。判据：`node --test tests/wechat.test.mjs`；真实扫码需人验证 | `src/wechat.mjs` · `src/wx-login.mjs` · CHANGELOG 0.5.0 |
 
 ---
 
