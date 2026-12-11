@@ -3,6 +3,13 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.2 — 2026-12-11
+
+**仅元数据更新：npm 包描述补上「微信扫码登录 / 锁住永久积分」（功能与 0.5.1 完全一致）**
+
+- 0.5.1 是先发布、描述后改的，导致 npm 页面简介仍写着「短信或粘贴」。本版重发一次，让 npm 的 description 与仓库/站点一致。
+- 代码零改动；`node --test` 仍 218 全绿。
+
 ## 0.5.1 — 2026-12-11
 
 **修复：微信扫码登录的二维码页用了容器 127.0.0.1，NAS 部署时你的浏览器打不开**
