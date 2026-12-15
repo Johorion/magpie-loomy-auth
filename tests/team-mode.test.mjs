@@ -147,5 +147,5 @@ test("多账号隔离团队目标", async () => {
 test("旧宿主隐藏设置（无 magpie → options 为空）", async () => {
   const p = await LoomyAuthPlugin({})
   assert.deepEqual(p.auth.options, [])
-  assert.equal(p.auth.methods.length, 3) // 微信扫码 / 短信 / 粘贴三条纯网络登录
+  assert.equal(p.auth.methods.length, 4) // 微信扫码 / 短信 / 本机客户端自动导入 / 粘贴
 })

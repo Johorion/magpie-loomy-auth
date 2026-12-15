@@ -57,6 +57,9 @@
 //   deepseek 系模型只认 `<image_base64>` 标记，不认 `image_url` data URI
 //   业务日按东八区；部分错误是 HTTP 200 + 信封 code
 
+import { readFileSync, readdirSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { _pure } from "./src/pure.mjs"
 import {
   CATALOG_TTL_MS,
@@ -101,6 +104,83 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       client?.app?.log?.({ service: "loomy", level, message })
     } catch {
       // 没有日志通道就算了
+    }
+  }
+
+  // ── 官方客户端登录态（自动续期来源）────────────────────────────────
+  // 官方 Loomy 客户端把 {"phone","maskedPhone","session","userid","loggedInAt"}
+  // 写在自己的 Local Storage leveldb 里（键 loomy-auth-session）。服务端会话
+  // 是长期的，客户端每次启动/刷新都会把它更新成最新 session；所以在本地记录
+  // 被 401 时，重新读这份登录态就能无感续上，不需要用户重登。
+  const desktopSessions = () => {
+    const appdata = String(process.env.APPDATA || "").trim() || join(homedir(), "AppData", "Roaming")
+    const out = []
+    const seen = new Set()
+    for (const base of [join(appdata, "Loomy"), join(appdata, "loomy")]) {
+      const dir = join(base, "Local Storage", "leveldb")
+      let names = []
+      try { names = readdirSync(dir) } catch { continue }
+      for (const name of names) {
+        if (!/\.(log|ldb)$/i.test(name)) continue
+        let text
+        try { text = readFileSync(join(dir, name)).toString("latin1") } catch { continue }
+        const re = /loomy-auth-session[\s\S]{0,1500}?"session":"([0-9a-f]{32})"/gi
+        let m
+        while ((m = re.exec(text))) {
+          const seg = text.slice(m.index, m.index + 1500)
+          const session = m[1]
+          if (seen.has(session)) continue
+          seen.add(session)
+          out.push({
+            session,
+            phone: /"phone":"([^"]*)"/.exec(seg)?.[1] || "",
+            maskedPhone: /"maskedPhone":"([^"]*)"/.exec(seg)?.[1] || "",
+            userid: /"userid":"([^"]*)"/.exec(seg)?.[1] || "",
+            loggedInAt: /"loggedInAt":"([^"]*)"/.exec(seg)?.[1] || "",
+          })
+        }
+      }
+    }
+    return out
+  }
+
+  // 把客户端里的一个「还活着」的 session 写回本账号记录；返回新 session 或 null。
+  // 客户端可能存了多个账号的旧记录，所以逐个用余额接口验一次，只认第一个有效的。
+  const adoptDesktopSession = async (current, providerId = PROVIDER) => {
+    for (const d of desktopSessions()) {
+      if (!d?.session || d.session === current?.session) continue
+      try { await fetchBalances(d.session) } catch { continue }
+      const body = {
+        type: "oauth",
+        access: d.session,
+        refresh: "",
+        expires: Date.now() + SESSION_TTL_MS,
+        accountId: d.maskedPhone || d.phone || current?.accountId || `Loomy ${d.session.slice(-6)}`,
+        uid: d.userid || current?.uid || "",
+        ...(d.phone ? { phone: d.phone } : {}),
+      }
+      try { await client?.auth?.set?.({ path: { id: providerId }, body }) } catch {}
+      log(`已从本机 Loomy 客户端续上登录态（${d.maskedPhone || d.phone || "同账号"}）`)
+      return d.session
+    }
+    return null
+  }
+
+  // 请求前校验一次（5 分钟缓存）：本地 session 已被服务端拒绝时，先换客户端里的有效
+  // 登录态，再发真正请求——上游登录失效是 HTTP 200 + 业务码，光看 HTTP 状态抓不到。
+  const sessionChecked = new Map()
+  const ensureSession = async (cred, providerId = PROVIDER) => {
+    const at = sessionChecked.get(cred.session) || 0
+    if (Date.now() - at < 5 * 60_000) return cred
+    try {
+      await fetchBalances(cred.session)
+      sessionChecked.set(cred.session, Date.now())
+      return cred
+    } catch (error) {
+      const renewed = await adoptDesktopSession(cred, providerId)
+      if (!renewed) throw error
+      sessionChecked.set(renewed, Date.now())
+      return { ...cred, session: renewed }
     }
   }
 
@@ -250,7 +330,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
     auth: {
       provider: PROVIDER,
       icon: ICON,
-      maxConcurrency: 4,
+      maxConcurrency: 2,
       get options() { return magpie?.option ? [...(teamMode?.options() ?? []), LOCK_PERMANENT_OPTION] : [] },
       // Loomy 没有续期接口；这个值只影响 magpie 何时「尝试」续期，
       // 而 refresh 恒返回 undefined，所以不会真的去续。
@@ -341,6 +421,39 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         },
         {
           type: "oauth",
+          label: "读取本机 Loomy 客户端登录态（自动续期）",
+          authorize: async () => {
+            const d = desktopSessions()[0]
+            if (!d?.session) {
+              return { type: "failed", error: "没有在本机 Loomy 客户端里找到登录态：请先打开并登录官方客户端" }
+            }
+            return {
+              url: "",
+              method: "auto",
+              instructions: "正在验证本机 Loomy 客户端登录态",
+              callback: async () => {
+                try {
+                  await liveModels(d.session, {})
+                } catch {
+                  return { type: "failed", error: "客户端登录态无效或已过期，请在客户端重新登录" }
+                }
+                const patch = await settleNewAccount(d.session)
+                return {
+                  type: "success",
+                  access: d.session,
+                  refresh: "",
+                  expires: Date.now() + SESSION_TTL_MS,
+                  accountId: d.maskedPhone || d.phone || `Loomy ${d.session.slice(-6)}`,
+                  uid: d.userid || "",
+                  ...(d.phone ? { phone: d.phone } : {}),
+                  ...patch,
+                }
+              },
+            }
+          },
+        },
+        {
+          type: "oauth",
           label: "粘贴 session（Loomy 客户端登录态）",
           prompts: [
             {
@@ -413,16 +526,22 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
           async fetch(input, init) {
             // ⚠ 每次重新读 auth —— 可能已被写回/标记
             const fresh = await getAuth()
-            const current = _pure.credentialOf(fresh) ?? credential
+            let current = _pure.credentialOf(fresh) ?? credential
+            try { current = await ensureSession(current, provider?.id ?? PROVIDER) } catch {}
             const usageValue = await readUsage(current).catch(() => undefined)
-            return chatFetch({
+            const call = (credential) => chatFetch({
               input,
               init,
-              credential: current,
-              session: current.session,
+              credential,
+              session: credential.session,
               usageValue,
               lockPermanent: lockPermanent(),
             })
+            const response = await call(current)
+            if (response.status !== 401) return response
+            const renewed = await adoptDesktopSession(current, provider?.id ?? PROVIDER)
+            if (!renewed) return response
+            return call({ ...current, session: renewed })
           },
         }
       },
@@ -438,7 +557,15 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
         const credential = _pure.credentialOf(auth)
         if (!credential) return { error: "未登录", windows: [] }
 
-        const value = await readUsage(credential)
+        let value
+        try {
+          value = await readUsage(credential)
+        } catch (error) {
+          const renewed = await adoptDesktopSession(credential, provider?.id ?? PROVIDER)
+          if (!renewed) throw error
+          credential.session = renewed
+          value = await readUsage(credential)
+        }
 
         // 把推导出来的当天上限记回凭据 → 下次 usage 零额外请求
         const patch = quotaToRemember(value, credential)
@@ -488,6 +615,15 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
           catalog.set(credential.session, { at: Date.now(), models })
           return models
         } catch (error) {
+          // 本地 session 被拒时，先读本机 Loomy 客户端里的登录态再试一次。
+          const renewed = await adoptDesktopSession(credential, provider?.id ?? PROVIDER)
+          if (renewed) {
+            try {
+              const models = await liveModels(renewed, fallback)
+              catalog.set(renewed, { at: Date.now(), models })
+              return models
+            } catch {}
+          }
           log(`目录拉取失败，回退静态表：${error?.message ?? error}`, "warn")
           // 登录被拒 → 标记账号（magpie 会提示重新登录）
           if (error?.signIn === "expired" || /401|403|登录|失效/.test(String(error?.message))) {

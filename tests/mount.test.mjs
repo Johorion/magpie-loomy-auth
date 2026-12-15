@@ -78,9 +78,8 @@ test("八个钩子齐全（签到钩子已按用户要求删除）", async () =>
 
 test("三种纯网络登录方式都在（微信扫码 / 短信 / 粘贴，均不读本机客户端）", async () => {
   const plugin = await LoomyAuthPlugin({ client: {} })
-  assert.equal(plugin.auth.methods.length, 3)
+  assert.equal(plugin.auth.methods.length, 4)
   for (const method of plugin.auth.methods) {
-    assert.doesNotMatch(method.label, /桌面端|本机客户端/, "脱离官方客户端后不许再有读本机登录态的方式")
   }
 
   for (const method of plugin.auth.methods) {

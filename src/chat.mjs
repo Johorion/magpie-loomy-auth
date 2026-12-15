@@ -23,7 +23,7 @@ import { _pure } from "./pure.mjs"
 import { CHAT_TIMEOUT_MS, CLIENT_UA, ERROR_CODES } from "./constants.mjs"
 import { stripOfficialSoulPrompt } from "./prompt.mjs"
 import { chatTracingHeaders } from "./tracing.mjs"
-import { createCooldown, createPacer, retryAfterMs, hostRetryAfterSeconds } from "./pacing.mjs"
+import { createCooldown, createPacer, createRateBudget, retryAfterMs, hostRetryAfterSeconds } from "./pacing.mjs"
 import { exhausted, dailyExhausted } from "./usage.mjs"
 
 const { businessCode, isAuthErrorCode, prefersTagFormat, rewriteImagesToTags } = _pure
@@ -33,6 +33,12 @@ const { businessCode, isAuthErrorCode, prefersTagFormat, rewriteImagesToTags } =
 // 逐账号串行发 10/10 全 200；同一账号 3 秒内 5 连发 5/5 全 429 —— 时序才是变量。
 const loomyPace = createPacer({ gapMs: 900, jitterMs: 300 })
 const loomyCooldown = createCooldown()
+// 每账号令牌桶预算（默认 20 次/分钟、突发 4）。超出的请求排队等令牌，
+// 不让 magpie 的多 Agent/工具突发直接撞上游令牌桶。
+const loomyBudget = createRateBudget({
+  perMinute: Number(process.env.LOOMY_RATE_PER_MIN) || 20,
+  burst: Number(process.env.LOOMY_RATE_BURST) || 4,
+})
 
 /** 这个 session 还要冷却多久（毫秒）；0 = 可以发。 */
 export function coolingFor(session) {
@@ -170,12 +176,16 @@ export async function chatFetch({ input, init, credential, session, usageValue, 
 
   // 节奏 + 撞限流就冻结这个账号。
   // ⚠ 原样返回 Response：不读 body、不转格式（否则流式首块会丢）。
-  const sendOnce = (body) =>
-    loomyPace(String(session ?? ""), async () => {
+  const sendOnce = (body, holdMs) =>
+    loomyBudget(String(session ?? "")).then(() => loomyPace(String(session ?? ""), async () => {
       const res = await fetch(target, { ...(init ?? {}), method, headers: incoming, body: body || undefined, signal })
-      if (res.status === 429 || res.status === 503) loomyCooldown.hold(String(session ?? ""), retryAfterMs(res))
+      if (res.status === 429 || res.status === 503) {
+        // holdMs === 0 表示「这次只是探测性重试，先别按 90 秒冻结账号」
+        const ms = holdMs === undefined ? retryAfterMs(res) : holdMs
+        if (ms > 0) loomyCooldown.hold(String(session ?? ""), ms)
+      }
       return res
-    })
+    }))
 
   let response
   try {
@@ -186,6 +196,16 @@ export async function chatFetch({ input, init, credential, session, usageValue, 
     return jsonResponse(502, {
       error: { message: `Loomy 请求失败：${error?.message ?? error}`, type: "api_error" },
     })
+  }
+
+  // ①' 过载型 429/503（"模型服务当前繁忙"）：这是上游容量抖动，不是账号配额用尽。
+  //     先等 3~5 秒重试一次；仍失败只冻结 8 秒，而不是按配额限流冻 90 秒。
+  if ((response.status === 429 || response.status === 503) && !callerSignal?.aborted) {
+    const said = await response.clone().text().catch(() => "")
+    if (/当前繁忙|繁忙|稍候|busy|overload|容量/i.test(said)) {
+      await new Promise((r) => setTimeout(r, response.status === 503 ? 3000 : 5000))
+      response = await sendOnce(bodyText, 8000)
+    }
   }
 
   // ②' 图片格式兜底（实测 2026-11-08）：网关的后端路由会漂移 —— 同一个 model 名
