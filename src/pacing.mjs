@@ -154,3 +154,43 @@ export function retryAfterMs(response, { now = Date.now, fallbackMs = 90_000, ma
   const seconds = hostRetryAfterSeconds(response, { fallbackSeconds: fallbackMs / 1000, maxSeconds: maxMs / 1000, now })
   return clampNum(Math.round(seconds * 1000), 0, maxMs)
 }
+
+/**
+ * 每账号令牌桶预算：每 `perMinute` 次/分钟匀速补桶，最多攒 `burst` 个令牌。
+ * 超出的请求自动排队等令牌，削掉 magpie 多 Agent/工具调用造成的短时突发。
+ */
+export function createRateBudget({
+  perMinute = 20,
+  burst = 4,
+  now = Date.now,
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+} = {}) {
+  if (!(perMinute > 0)) throw new TypeError("createRateBudget: perMinute 必须为正数")
+  if (!(burst >= 1)) throw new TypeError("createRateBudget: burst 至少为 1")
+  const ratePerMs = perMinute / 60_000
+  const lanes = new Map()
+
+  return function take(key) {
+    const k = String(key ?? "")
+    let lane = lanes.get(k)
+    if (!lane) {
+      lane = { chain: Promise.resolve(), tokens: burst, last: now() }
+      lanes.set(k, lane)
+    }
+    const run = lane.chain.then(async () => {
+      const t = now()
+      lane.tokens = Math.min(burst, lane.tokens + Math.max(0, t - lane.last) * ratePerMs)
+      lane.last = t
+      if (lane.tokens >= 1) {
+        lane.tokens -= 1
+        return
+      }
+      const needMs = Math.ceil((1 - lane.tokens) / ratePerMs)
+      lane.tokens = 0
+      lane.last = t + needMs
+      await sleepFn(needMs)
+    })
+    lane.chain = run.catch(() => {})
+    return run
+  }
+}

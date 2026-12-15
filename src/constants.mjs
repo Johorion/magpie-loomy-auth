@@ -15,8 +15,12 @@ export const XFYUN_ACCOUNT_BASE =
 
 export const NPM = "@ai-sdk/openai-compatible"
 
-/** Loomy 无续期接口：会话固定 14 天（上游 expire=14d），到期只能重登。 */
-export const SESSION_TTL_MS = 14 * 24 * 3600_000
+/**
+ * 会话不是 14 天固定过期：实测 2026-11-16 登录的 session 在 2026-12-15 仍能读写
+ * （余额/身份接口 200）。此前写死 14 天会让 magpie 在服务端会话仍有效时把账号
+ * 标成「需要重新登录」。这里只给一个很长的本地期限，真正的过期以接口 401 为准。
+ */
+export const SESSION_TTL_MS = 365 * 24 * 3600_000
 
 /** 模型目录进程内缓存 */
 export const CATALOG_TTL_MS = 10 * 60_000

@@ -3,6 +3,18 @@
 > 每个版本一节，**一条一行**，说用户能感知的变化。
 > 格式与发布流程见 [magpie-plugin-scaffold](https://github.com/Johorion/magpie-plugin-scaffold) 的 [UPDATING.md](https://github.com/Johorion/magpie-plugin-scaffold/blob/main/UPDATING.md)。
 
+## 0.5.7 — 2026-12-15
+
+**修复：会话被误判过期 / 上游偶发繁忙即冻号 / 多 Agent 突发撞限流**
+
+- 会话不再写死 14 天：实测 2026-11-16 的 session 到 2026-12-15 仍可用，本地期限改为 365 天，真正过期以接口 401 为准 —— 不再出现「服务端还活着、magpie 却标『需要重新登录』」。
+- 新增第 4 种登录方式「读取本机 Loomy 客户端登录态（自动续期）」：从官方客户端 Local Storage 取回仍有效的 session；chat 遇 401、usage / 模型目录拉取失败时，自动从客户端找回有效 session 并写回本账号，无需手动重登。
+- 每账号令牌桶限流（默认 20 次/分钟、突发 4；`LOOMY_RATE_PER_MIN` / `LOOMY_RATE_BURST` 可调），超出排队 —— 削掉 magpie 多 Agent / 工具调用的短时突发，不再直接撞上游令牌桶。
+- 过载型 429/503（「模型服务当前繁忙」）先等 3~5 秒重试一次，仍失败只冻结 8 秒，而不是按配额限流冻 90 秒。
+- 卡片并发 `maxConcurrency` 4 → 2。
+- 新增 `tests/rate-budget.test.mjs`。
+- 判据：`node --test tests/*.test.mjs` 227 全绿。
+
 ## 0.5.3 — 2026-12-11
 
 **修复：429 被限流后账号被按到「次日重置」，导致 8 个号越用越少（实为其中几个排在队尾）**
