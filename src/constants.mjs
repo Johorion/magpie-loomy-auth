@@ -26,6 +26,17 @@ export const SESSION_TTL_MS = 365 * 24 * 3600_000
 export const CATALOG_TTL_MS = 10 * 60_000
 
 /**
+ * 新手任务（aside 展示）进程内缓存。
+ *
+ * 它是一次性奖励、领完就没，只做 aside 展示、不参与路由；
+ * 60 分钟足够跟上「完成任务」的进度，又能少打纯展示端点。
+ */
+export const ONBOARDING_TTL_MS = 60 * 60_000
+
+/** 新手任务查询失败后的重试间隔（失败时保留上一次成功值）。 */
+export const ONBOARDING_FAIL_TTL_MS = 5 * 60_000
+
+/**
  * 额度进程内缓存（成功）。
  *
  * ⚠ 这个 TTL 同时也是**请求热路径上的额度闸**（chat 前读同一份缓存判耗尽），

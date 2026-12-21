@@ -77,6 +77,7 @@ import { chatFetch } from "./src/chat.mjs"
 import { createTeamModeController } from "./src/team-mode.mjs"
 import { startWechatLogin, openBrowser } from "./src/wx-login.mjs"
 import { inviteCandidates, ownerTag, rememberInviteCodes } from "./src/invite-store.mjs"
+import { createOnboardingCache } from "./src/onboarding-cache.mjs"
 
 const API_URL = `${INTEGRATION_BASE}/api/v1`
 
@@ -190,27 +191,16 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
   // 目录进程内缓存：session -> { at, models }
   const catalog = new Map()
 
-  // 新手任务缓存：session -> { at, value }。它是**一次性**奖励、领完就没，
-  // 只作 aside 展示、不参与路由；60 分钟仍足够跟上「完成任务」的进度，
-  // 又能把这条纯展示请求从「每个 usage tick 一次」压到 1/6（magpie 会按
-  // trayUsageEvery 反复刷 usage，这条端点本不该跟着刷）。
-  const onboardingCache = new Map()
-  const ONBOARDING_TTL_MS = 60 * 60_000
-
-  const onboardingWindowFor = async (credential) => {
-    const hit = onboardingCache.get(credential.session)
-    if (hit && Date.now() - hit.at < ONBOARDING_TTL_MS) return hit.value
-    let value = null
-    try {
+  // 新手任务：一次性可领的 1 万分，只做 aside 展示（不参与路由）。
+  // 它是另一个端点、而 usage 会被频繁刷新，所以单独缓存：
+  // 成功 60 分钟、失败 5 分钟并保留上次成功值（见 src/onboarding-cache.mjs）。
+  const onboarding = createOnboardingCache({
+    fetchWindow: async (credential) => {
       const state = await fetchOnboarding(credential.session)
-      value = _pure.onboardingWindow(state.tasks, state.total)
-    } catch {
-      // 拿不到就不画这一格 —— 不许因为一个加分项让整张卡片报错
-      value = null
-    }
-    onboardingCache.set(credential.session, { at: Date.now(), value })
-    return value
-  }
+      return _pure.onboardingWindow(state.tasks, state.total)
+    },
+  })
+  const onboardingWindowFor = onboarding.windowFor
 
   /**
    * 把 quota 写回凭据，让下次 usage 走「0 额外请求」的快路径。
@@ -271,7 +261,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
       const { claimed } = await claimAllTasks(session, state.tasks)
       if (claimed.length > 0) {
         const gained = claimed.reduce((n, x) => n + x.points, 0)
-        onboardingCache.set(session, { at: Date.now(), value: null })
+        onboarding.forget(session)
         clearUsageCache()
         log(`自动领取：新手任务 ${claimed.length} 项(+${gained} 分)`)
       }
@@ -575,7 +565,7 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
 
         const usage = publicUsage(value)
         // 新手任务：一次性可领的 1 万分，只做 aside 展示（不参与路由）。
-        // ⚠ 单独缓存 10 分钟 —— 它是另一个端点，而 usage 会被频繁刷新。
+        // 缓存见 src/onboarding-cache.mjs（成功 60 分钟 / 失败 5 分钟重试）。
         const extra = value._team ? undefined : await onboardingWindowFor(credential)
         if (extra) usage.windows = [...(usage.windows ?? []), extra]
 
