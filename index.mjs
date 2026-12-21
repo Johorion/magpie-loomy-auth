@@ -190,10 +190,12 @@ export const LoomyAuthPlugin = async ({ client, magpie } = {}) => {
   // 目录进程内缓存：session -> { at, models }
   const catalog = new Map()
 
-  // 新手任务缓存：session -> { at, value }。10 分钟，足够跟上任务进度，
-  // 又不至于让每次 usage 刷新都多打一个端点。
+  // 新手任务缓存：session -> { at, value }。它是**一次性**奖励、领完就没，
+  // 只作 aside 展示、不参与路由；60 分钟仍足够跟上「完成任务」的进度，
+  // 又能把这条纯展示请求从「每个 usage tick 一次」压到 1/6（magpie 会按
+  // trayUsageEvery 反复刷 usage，这条端点本不该跟着刷）。
   const onboardingCache = new Map()
-  const ONBOARDING_TTL_MS = 10 * 60_000
+  const ONBOARDING_TTL_MS = 60 * 60_000
 
   const onboardingWindowFor = async (credential) => {
     const hit = onboardingCache.get(credential.session)
