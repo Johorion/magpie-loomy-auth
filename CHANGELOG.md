@@ -261,7 +261,7 @@
 
 ## 0.1.37 — 2026-12-01
 
-- 粘贴 session 的登录补上 OAuth 回调（宿主不再报 `sign-in gave nothing to finish it with`）—— 感谢 @zqr10159 的 #23。
+- 粘贴 session 的登录补上 OAuth 回调（宿主不再报 `sign-in gave nothing to finish it with`）—— 感谢 @johorion 的 #23。
 - 发图时用途头改发 `kb.vision`（官方客户端识图走的就是它），纯文本请求仍 `chat.message`（#22）。
 - 上游 2026-12-01 移除了 dated `deepseek-v4-flash-1017`：规则改为「两条都在时优先 dated，只剩裸名就展示裸名」，不再从静态表补回已被移除的 id（#25）。
 
