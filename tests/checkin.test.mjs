@@ -39,7 +39,7 @@ test("失败是 failed（带原因），不会伪装成成功", () => {
   assert.match(r.message, /登录已失效/)
 })
 
-test("所有返回的 outcome 都必须是契约合法值 —— 这里就是 sucooer 那个 \"success\" 翻车的地方", () => {
+test("所有返回的 outcome 都必须是契约合法值 —— 这里就是 早期实现那个 \"success\" 翻车的地方", () => {
   const cases = [
     { ok: true, alreadyProcessed: true, dailyQuota: 5000 },
     { ok: true, alreadyProcessed: false, dailyQuota: 5000, dailyConsumed: 10 },
@@ -64,7 +64,7 @@ test("签到拿到上限才写回凭据；拿不到不写（不编造 dailyQuota
   assert.deepEqual(quotaPatch({ ok: false }), {})
 })
 
-// ── 凭据形状（sucooer 只认第一种，于是收到映射就变成「未登录」）──────
+// ── 凭据形状（早期实现只认第一种，于是收到映射就变成「未登录」）──────
 
 test("四种凭据形态都要认", () => {
   const flat = { type: "oauth", access: "S1", accountId: "138****8000" }

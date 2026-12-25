@@ -301,7 +301,7 @@ function mergeQuotaReadings(remembered, derived, now) {
 // ════════════════════════════════════════════════════════════════════
 
 /**
- * magpie 交来的 auth 有四种形态，全部要认（sucooer 只认第一种，
+ * magpie 交来的 auth 有四种形态，全部要认（早期实现只认第一种，
  * 于是收到 provider 映射就返回 null → 卡片永远「未登录」）：
  *
  *   A `{type:"oauth", access, refresh, expires, accountId, uid, phone, dailyQuota…}`
@@ -710,7 +710,7 @@ function looksLikeInsufficientPoints(text) {
  * ⚠⚠ 这是市场插件正在犯的那个错：契约的合法值只有
  *   `claimed / done / ineligible / inactive / captcha / failed`
  *   （`magpie-plugin-contract-full.txt` 的 `checkinOutcomes`）。
- *   sucooer 成功时返回 `{outcome:"success"}` —— 不在表里，
+ *   早期实现成功时返回 `{outcome:"success"}` —— 不在表里，
  *   magpie 一律归为 `failed` 但**保留 message**，于是用户看到
  *   「签到失败 · 每日赠送积分已刷新」这种自相矛盾的行。
  *
